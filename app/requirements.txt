@@ -1,0 +1,19 @@
+# 直接用到的组件
+av==18.1.1
+numpy==2.4.6
+pillow==13.0.0
+rapidocr-onnxruntime==1.4.4
+sherpa-onnx==2.0.4
+# 上面这些组件依赖的组件，固定版本，保证每台电脑装出来一样
+colorama==0.4.6
+flatbuffers==26.12.11
+onnxruntime==1.32.0
+opencv-python==5.1.0.95
+packaging==26.4
+protobuf==7.37.0
+pyclipper==1.4.0
+PyYAML==6.0.5
+shapely==2.2.0
+sherpa-onnx-core==2.0.4
+six==1.17.0
+tqdm==4.70.1

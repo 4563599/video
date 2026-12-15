@@ -1,0 +1,9 @@
+# 只上传软件本身，其他东西（视频、结果、组件、模型）一律不上传
+/*
+!/.gitattributes
+!/.gitignore
+!/README.md
+!/app/
+!/安装.bat
+!/启动.bat
+__pycache__/
