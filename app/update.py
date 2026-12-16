@@ -20,8 +20,8 @@ ZIP_URL = f"https://github.com/{REPO}/archive/refs/heads/main.zip"
 READY = ROOT / "runtime" / "installed.txt"
 # 这些是组件、模型和用户的数据，更新时绝不能碰
 PROTECTED = {"runtime", "python", "models", "tools", "结果", ".git"}
-REQUIRED = {"app/main.py", "app/extract.py", "app/ocr.py", "app/layout.py", "app/pages.py", "app/update.py", "app/install.ps1",
-            "app/requirements.txt", "app/version.json", "启动.bat"}
+REQUIRED = {"app/main.py", "app/extract.py", "app/ocr.py", "app/layout.py", "app/pages.py", "app/folders.py",
+            "app/update.py", "app/install.ps1", "app/requirements.txt", "app/version.json", "启动.bat"}
 # 这些文件变了，说明组件或模型有变化，要重新运行安装
 NEEDS_INSTALL = ("app/requirements.txt", "app/install.ps1")
 

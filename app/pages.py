@@ -21,7 +21,11 @@ def save_page(folder, data):
 def refresh_pages():
     """只换页面的样子，里面的文字和图片不变。"""
     begin, _, end = template().partition(PLACE)
-    for page in RESULTS.glob("*/index.html"):
+    for folder, inner, files in os.walk(RESULTS):
+        if "index.html" not in files:
+            continue
+        inner[:] = [d for d in inner if d != "images"]
+        page = Path(folder) / "index.html"
         try:
             text = page.read_text("utf-8")
             if text.startswith(begin) and text.endswith(end):

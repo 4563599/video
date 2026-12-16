@@ -529,7 +529,11 @@ def clock_text(seconds):
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
 
 
-def new_folder(path):
+def new_folder(path, place):
+    """place：选文件夹时已经定好的位置；单独选的视频按名字新建，重名就加序号。"""
+    if place:
+        (place / "images").mkdir(parents=True, exist_ok=True)
+        return place
     name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(path).stem).strip(" .")[:60].strip(" .") or "视频"
     folder, n = RESULTS / name, 2
     while folder.exists():
@@ -546,18 +550,21 @@ def write_results(path, mode, items, folder):
         "items": [{"time": clock_text(i["start"]), "text": i["text"],
                    "image": i["image"], "code": i["code"], "screen": i["screen"]} for i in items],
     }
-    save_page(folder, data)
     with open(folder / "文字表格.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
         writer.writerow(["开始", "结束", "文字", "图片", "画面里的代码", "画面里的其他文字"])
         for i in items:
             writer.writerow([clock_text(i["start"]), clock_text(i["end"]), i["text"], i["image"], i["code"], i["screen"]])
+    save_page(folder, data)  # 最后写网页：有网页就说明这个视频做完了
 
 
 def run(args):
     path = Path(args.video).resolve()
     if not path.is_file():
         raise UserError("找不到这个视频文件")
+    place = Path(args.save_to).resolve() if args.save_to else None
+    if place and len(str(place / "images" / "0001.jpg")) > 259:
+        raise UserError("文件夹和视频的名字太长，超过了 Windows 的限制。请把软件移到短一点的位置，比如 D:\\video")
     os.chdir(ROOT)  # 模型用相对路径读取，避免中文目录出问题
     folder = None
     try:
@@ -566,11 +573,11 @@ def run(args):
             items = transcribe(audio, args.language, Progress("查找说话的位置", 0.08, 0.15),
                                Progress("把讲话转成文字", 0.15, 0.5))
             del audio
-            folder = new_folder(path)
+            folder = new_folder(path, place)
             label = "截图并识别画面文字" if args.ocr else "截图"
             add_pictures(path, items, folder, args.ocr, Progress(label, 0.5, 0.99))
         else:
-            folder = new_folder(path)
+            folder = new_folder(path, place)
             items = read_subtitles(path, args.area, folder, Progress("读取画面字幕", 0, 0.99))
         write_results(path, args.mode, items, folder)
     except BaseException:
@@ -586,8 +593,13 @@ def remove_unfinished(folder):
         picture.unlink()
     for name in ("index.html", "文字表格.csv"):
         (folder / name).unlink(missing_ok=True)
-    (folder / "images").rmdir()
-    folder.rmdir()
+    try:
+        (folder / "images").rmdir()
+        while RESULTS in folder.parents:
+            folder.rmdir()
+            folder = folder.parent
+    except OSError:
+        pass  # 里面还有别的结果，留着
 
 
 def main():
@@ -598,6 +610,7 @@ def main():
     parser.add_argument("--language", choices=["auto", "zh", "en"], default="auto")
     parser.add_argument("--area", choices=list(AREAS), default="bottom")
     parser.add_argument("--no-ocr", dest="ocr", action="store_false")
+    parser.add_argument("--save-to")
     parser.add_argument("--stop-file")
     args = parser.parse_args()
     Progress.stop_file = args.stop_file

@@ -1,4 +1,4 @@
-"""视频提取的主窗口：选视频、选文字来源、看进度、打开结果。"""
+"""视频提取的主窗口：选视频或文件夹、选文字来源、看进度、打开结果。"""
 import ctypes
 import json
 import os
@@ -12,22 +12,28 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import update
+from folders import FORMATS, find_videos
 from pages import RESULTS, ROOT, refresh_pages
 
 APP = Path(__file__).resolve().parent
-FORMATS = "*.mp4 *.flv *.mkv *.avi *.mov *.wmv *.webm *.m4v *.ts *.mpg *.mpeg *.3gp *.rmvb"
 LANGUAGES = {"自动判断": "auto", "中文": "zh", "英文": "en"}
 AREAS = {"底部": "bottom", "顶部": "top", "整个画面": "full"}
 CHECK_EVERY = 6 * 60 * 60 * 1000  # 软件一直开着时，每 6 小时检查一次新版本
 
 
+def keep_awake(on):
+    """处理视频时不让电脑自动睡眠，屏幕照常可以关。"""
+    ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
+
+
 class Window:
     def __init__(self, root):
         self.root = root
-        self.jobs = {}            # 列表行 -> {path, state, page, message}
+        self.jobs = {}            # 列表行 -> {path, state, page, message, top, target}
         self.events = queue.Queue()
         self.process = None
         self.stop_file = None
+        self.latest = ""          # 最近处理的那一行
         self.running = False      # 用户要求继续处理
         self.active = False       # 有一个视频正在处理（停止后还要等它收尾）
         self.updating = False     # 正在下载和替换新版本
@@ -71,6 +77,8 @@ class Window:
         top = ttk.Frame(root)
         top.grid(row=1, sticky="ew", padx=pad, pady=(pad, px(8)))
         ttk.Button(top, text="选择视频…", command=self.choose).pack(side="left")
+        self.folder_button = ttk.Button(top, text="选择文件夹…", command=self.choose_folder)
+        self.folder_button.pack(side="left", padx=(px(8), 0))
         self.remove_button = ttk.Button(top, text="从列表移除", command=self.remove)
         self.remove_button.pack(side="left", padx=px(8))
         ttk.Button(top, text="打开结果文件夹", command=self.open_folder).pack(side="right")
@@ -81,11 +89,13 @@ class Window:
         middle.grid(row=2, sticky="nsew", padx=pad)
         middle.columnconfigure(0, weight=1)
         middle.rowconfigure(0, weight=1)
-        self.table = ttk.Treeview(middle, columns=("name", "state"), show="headings")
+        self.table = ttk.Treeview(middle, columns=("folder", "name", "state"), show="headings")
+        self.table.heading("folder", text="文件夹", anchor="w")
         self.table.heading("name", text="视频", anchor="w")
         self.table.heading("state", text="状态", anchor="w")
-        self.table.column("name", width=px(460))
-        self.table.column("state", width=px(320))
+        self.table.column("folder", width=px(230))
+        self.table.column("name", width=px(270))
+        self.table.column("state", width=px(300))
         bar = ttk.Scrollbar(middle, command=self.table.yview)
         self.table.configure(yscrollcommand=bar.set)
         self.table.grid(sticky="nsew")
@@ -150,11 +160,17 @@ class Window:
             state="normal" if any(j["state"] != "running" for j in picked) else "disabled")
         current = next((j for j in self.jobs.values() if j["state"] == "running"), None)
         if current and not (len(picked) == 1 and picked[0]["state"] in ("done", "failed")):
-            self.note.configure(text=f"{Path(current['path']).name}：{current['message']}")
+            left = sum(j["state"] == "waiting" for j in self.jobs.values())
+            self.note.configure(text=f"{Path(current['path']).name}：{current['message']}"
+                                     + (f"，后面还有 {left} 个" if left else ""))
         elif len(picked) == 1:
             self.note.configure(text=picked[0]["message"])
         elif not self.jobs:
-            self.note.configure(text="点「选择视频」添加 MP4、FLV 等视频，可以一次选多个。")
+            self.note.configure(text="点「选择视频」添加 MP4、FLV 等视频；点「选择文件夹」自动找出里面所有子文件夹的视频。")
+        else:
+            done, failed = (sum(j["state"] == s for j in self.jobs.values()) for s in ("done", "failed"))
+            self.note.configure(text=f"共 {len(self.jobs)} 个视频，已完成 {done} 个"
+                                     + (f"，失败 {failed} 个" if failed else ""))
 
     def update_job(self, row, state, message):
         self.jobs[row].update(state=state, message=message)
@@ -232,8 +248,9 @@ class Window:
 
     def update_finished(self, event):
         if event["type"] == "updated":
-            videos = [j["path"] for j in self.jobs.values() if j["state"] in ("waiting", "failed")]
-            update.restart(event["needs_install"], videos)
+            chosen = dict.fromkeys(j["top"] or j["path"] for j in self.jobs.values()
+                                   if j["state"] in ("waiting", "failed"))
+            update.restart(event["needs_install"], chosen)
             self.root.destroy()
             return
         self.updating = False
@@ -246,21 +263,62 @@ class Window:
 
     def choose(self):
         paths = filedialog.askopenfilenames(
-            parent=self.root, title="选择视频", filetypes=[("视频文件", FORMATS), ("所有文件", "*.*")])
-        self.add(paths)
+            parent=self.root, title="选择视频",
+            filetypes=[("视频文件", " ".join("*" + f for f in FORMATS)), ("所有文件", "*.*")])
+        self.add_videos(paths)
 
-    def add(self, paths):
-        active = {j["path"] for j in self.jobs.values() if j["state"] in ("waiting", "running")}
-        row = None
-        for path in map(str, map(Path, paths)):
-            if path in active:
-                continue
-            row = self.table.insert("", "end", values=(Path(path).name, "等待"))
-            self.jobs[row] = {"path": path, "state": "waiting", "page": None, "message": "等待"}
-        if row:
-            self.table.selection_set(row)
-            self.table.see(row)
+    def add_videos(self, paths):
+        rows = self.add((p, p.parent.name, None) for p in map(Path, paths))
+        if rows:
+            self.table.selection_set(rows[-1])
+            self.table.see(rows[-1])
+
+    def choose_folder(self):
+        folder = filedialog.askdirectory(parent=self.root, title="选择文件夹，里面所有子文件夹的视频都会找出来", mustexist=True)
+        if folder:
+            self.search(folder)
+
+    def search(self, folder):
+        """在后台找，文件很多时窗口也不会卡住。"""
+        self.folder_button.configure(state="disabled", text="正在查找…")
+
+        def job():
+            self.events.put((None, {"type": "found", "top": str(Path(folder)), "videos": find_videos(folder)}))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def found(self, event):
+        self.folder_button.configure(state="normal", text="选择文件夹…")
+        if not event["videos"]:
+            messagebox.showinfo("选择文件夹", "这个文件夹和它的子文件夹里没有找到视频。", parent=self.root)
+            return
+        for row, job in self.jobs.items():
+            if job["state"] == "done" and job["target"] and not Path(job["page"]).exists():
+                self.update_job(row, "waiting", "等待")  # 结果被删掉了，重新提取
+        rows = self.add(event["videos"], event["top"])
+        self.table.selection_set(())
+        if rows:
+            self.table.see(rows[-1])
+            self.table.see(rows[0])
         self.refresh()
+
+    def add(self, videos, top=None):
+        """videos：[(视频, 所在文件夹, 结果文件夹)]，单独选的视频没有定好的结果文件夹。返回新加的行。"""
+        active = {j["path"] for j in self.jobs.values() if j["state"] in ("waiting", "running")}
+        targets = {j["target"] for j in self.jobs.values() if j["target"]}
+        rows = []
+        for path, folder, target in videos:
+            if target in targets or not target and str(path) in active:
+                continue
+            page = target / "index.html" if target else None
+            done = bool(page and page.exists())
+            message = "以前提取过，双击打开" if done else "等待"
+            row = self.table.insert("", "end", values=(folder, path.name, message))
+            self.jobs[row] = {"path": str(path), "state": "done" if done else "waiting", "message": message,
+                              "page": page if done else None, "top": top, "target": target}
+            rows.append(row)
+        self.refresh()
+        return rows
 
     def remove(self):
         for row in self.table.selection():
@@ -289,6 +347,10 @@ class Window:
             self.stop_current()
             self.refresh()
         else:
+            try:
+                (ROOT / "错误日志.txt").unlink(missing_ok=True)
+            except OSError:
+                pass  # 正在别的软件里打开，接着往后写就行
             # 失败的视频换个选项后可以直接重试
             for row, job in self.jobs.items():
                 if job["state"] == "failed":
@@ -305,16 +367,24 @@ class Window:
         row = next((r for r, j in self.jobs.items() if j["state"] == "waiting"), None)
         if not self.running or row is None:
             self.running = False
+            keep_awake(False)
             self.refresh()
             return
+        keep_awake(True)
         self.stop_file = os.path.join(tempfile.gettempdir(), f"video-extract-{os.getpid()}-{row}.stop")
         Path(self.stop_file).unlink(missing_ok=True)
         command = [sys.executable.replace("pythonw.exe", "python.exe"), str(APP / "extract.py"),
                    self.jobs[row]["path"], "--mode", self.mode.get(),
                    "--language", LANGUAGES[self.language.get()], "--area", AREAS[self.area.get()],
                    "--stop-file", self.stop_file]
+        if self.jobs[row]["target"]:
+            command += ["--save-to", str(self.jobs[row]["target"])]
         if not self.ocr.get():
             command.append("--no-ocr")
+        # 列表跟着往下走；用户正在看别处时不跳
+        if not self.latest or not self.table.exists(self.latest) or self.table.bbox(self.latest):
+            self.table.see(row)
+        self.latest = row
         self.active = True
         self.meter["value"] = 0
         self.update_job(row, "running", "正在启动…")
@@ -324,7 +394,8 @@ class Window:
         """在后台线程里运行 extract.py，把进度放进队列。"""
         finished = False
         try:
-            with open(ROOT / "错误日志.txt", "w", encoding="utf-8") as log:
+            with open(ROOT / "错误日志.txt", "a", encoding="utf-8") as log:
+                print(f"\n== {self.jobs[row]['path']}", file=log, flush=True)
                 self.process = subprocess.Popen(
                     command, stdout=subprocess.PIPE, stderr=log, stdin=subprocess.DEVNULL,
                     encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
@@ -353,6 +424,8 @@ class Window:
                 self.update_finished(event)
                 if kind == "updated":
                     return
+            elif kind == "found":
+                self.found(event)
             elif kind == "progress":
                 self.meter["value"] = event["value"]
                 self.update_job(row, "running", f"{event['label']}（{event['value']:.0%}）")
@@ -364,6 +437,7 @@ class Window:
                 self.meter["value"] = 0
                 self.update_job(row, "waiting", "已停止，点「开始提取」会重新处理")
             elif kind == "error":
+                self.meter["value"] = 0
                 self.update_job(row, "failed", event["message"])
             elif kind == "end":
                 self.process = None
@@ -392,7 +466,9 @@ def main():
         pass
     root = tk.Tk()
     window = Window(root)
-    window.add(p for p in sys.argv[1:] if Path(p).is_file())
+    window.add_videos(p for p in sys.argv[1:] if Path(p).is_file())
+    for folder in filter(os.path.isdir, sys.argv[1:]):
+        window.search(folder)
     if "--updated" in sys.argv:
         info = update.current()
         window.show_banner(f"已更新到 {info['version']}：{'；'.join(info['notes'])}", False)
