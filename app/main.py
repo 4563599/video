@@ -12,10 +12,9 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import update
+from pages import RESULTS, ROOT, refresh_pages
 
 APP = Path(__file__).resolve().parent
-ROOT = APP.parent
-RESULTS = ROOT / "结果"
 FORMATS = "*.mp4 *.flv *.mkv *.avi *.mov *.wmv *.webm *.m4v *.ts *.mpg *.mpeg *.3gp *.rmvb"
 LANGUAGES = {"自动判断": "auto", "中文": "zh", "英文": "en"}
 AREAS = {"底部": "bottom", "顶部": "top", "整个画面": "full"}
@@ -398,6 +397,7 @@ def main():
         info = update.current()
         window.show_banner(f"已更新到 {info['version']}：{'；'.join(info['notes'])}", False)
     root.after(1000, window.auto_check)
+    threading.Thread(target=refresh_pages, daemon=True).start()
     root.mainloop()
 
 

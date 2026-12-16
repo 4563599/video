@@ -10,7 +10,6 @@ import difflib
 import json
 import os
 import re
-import statistics
 import sys
 import time
 import unicodedata
@@ -21,8 +20,10 @@ import av
 import numpy as np
 from PIL import Image
 
-ROOT = Path(__file__).resolve().parent.parent
-RESULTS = ROOT / "结果"
+from layout import layout_text, rows_of, split_code
+from ocr import Ocr
+from pages import RESULTS, ROOT, save_page
+
 RATE = 16000
 
 
@@ -262,30 +263,94 @@ def find_speech(audio, progress):
     return found
 
 
+WORD = re.compile(r"\s*(?:[A-Za-z0-9_]+(?:[.'+#/:@-]+[A-Za-z0-9_]+)*[+#]*|\S)")
+REPEATED = re.compile(r"(.{4,40}?)\1{4,}")
+
+
+def sounds(text):
+    return [c for c in text.lower() if c.isalnum()]
+
+
+def add_times(text, timed, begin, end):
+    """给没有时间的文字配上时间。timed 是另一个模型听出的 [(字, 秒)]，两边对得上的字用它的时间，其余的按比例推算。"""
+    heard = [(c, at) for token, at in timed for c in sounds(token)]
+    words = [m[0] for m in WORD.finditer(text)]
+    letters = [c for word in words for c in sounds(word)]
+    known = [(-1, begin)]
+    matcher = difflib.SequenceMatcher(None, letters, [c for c, _ in heard], autojunk=False)
+    for a, b, size in matcher.get_matching_blocks():
+        # 零散的一两个英文字母对上多半是碰巧，不能用
+        if size >= 4 or any(not c.isascii() for c in letters[a:a + size]):
+            known += [(a + k, heard[b + k][1]) for k in range(size)]
+    known.append((len(letters), max(end, known[-1][1])))
+    times = np.interp(range(len(letters) + 1), [i for i, _ in known], [at for _, at in known])
+    tokens, n = [], 0
+    for word in words:
+        size = len(sounds(word))
+        word = re.sub(r"^\s+", "▁", word)
+        # 标点没有声音，时间跟着前一个字
+        start, stop = float(times[n if size else max(n - 1, 0)]), float(times[max(n + size - 1, 0)])
+        if size >= 4 and word[-1].isalnum():
+            # 长单词要说一会儿：最后一个字母单独记时间，后面判断停顿才准
+            tokens += [(word[:-1], start), (word[-1], stop)]
+        else:
+            tokens.append((word, start))
+        n += size
+    return tokens
+
+
+class Listener:
+    """Qwen3-ASR 听得最准，但不知道每个字在什么时候说的；SenseVoice 很快，用来取时间和核对。"""
+    LANGUAGES = {"zh": "Chinese", "en": "English"}
+
+    def __init__(self, language):
+        import sherpa_onnx
+
+        threads = max(2, min(8, (os.cpu_count() or 4) // 2))
+        self.language = language
+        self.timer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model="models/sense_voice.int8.onnx", tokens="models/tokens.txt",
+            num_threads=threads, language=language, use_itn=True)
+        folder = "models/qwen3_asr"
+        self.writer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+            conv_frontend=f"{folder}/conv_frontend.onnx", encoder=f"{folder}/encoder.int8.onnx",
+            decoder=f"{folder}/decoder.int8.onnx", tokenizer=f"{folder}/tokenizer",
+            num_threads=threads, max_total_len=1024, max_new_tokens=400)
+
+    @staticmethod
+    def decode(recognizer, sound, language=None):
+        stream = recognizer.create_stream()
+        if language:
+            stream.set_option("language", language)
+        stream.accept_waveform(RATE, sound)
+        recognizer.decode_stream(stream)
+        return stream.result
+
+    def __call__(self, sound, offset):
+        """返回 [(字或词, 秒)]。"""
+        sound = sound.astype(np.float32) / 32768
+        result = self.decode(self.timer, sound)
+        timed = [(t, offset + at) for t, at in zip(result.tokens, result.timestamps)]
+        # 选「自动判断」时由模型自己判断，实测比硬性指定更准
+        text = self.decode(self.writer, sound, self.LANGUAGES.get(self.language)).text
+        text = re.sub(r"^\s*language [A-Za-z]+<asr_text>", "", text)
+        # 大模型偶尔会漏掉一大段，或者不停重复同一句，这时改用另一个模型的结果
+        heard = len(sounds("".join(result.tokens)))
+        if heard >= 8 and len(sounds(text)) < 0.6 * heard or REPEATED.search(text):
+            return timed
+        return add_times(text, timed, offset, offset + len(sound) / RATE)
+
+
 def transcribe(audio, language, progress_vad, progress_asr):
     """返回 [{start, end, text}]，每项是一句话。"""
-    import sherpa_onnx
-
     segments = find_speech(audio, progress_vad)
     if not segments:
         raise UserError("没有听到说话声，请把「文字来源」改成「画面字幕」再试")
-    recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model="models/sense_voice.int8.onnx",
-        tokens="models/tokens.txt",
-        num_threads=max(2, min(6, (os.cpu_count() or 4) // 2)),
-        language=language,
-        use_itn=True,
-    )
+    listen = Listener(language)
 
     def recognize(begin, end):
         end = min(len(audio), end + int(0.15 * RATE))
-        stream = recognizer.create_stream()
-        stream.accept_waveform(RATE, audio[begin:end].astype(np.float32) / 32768)
-        recognizer.decode_stream(stream)
-        result = stream.result
-        offset = begin / RATE
-        tokens = [(t, offset + at) for t, at in zip(result.tokens, result.timestamps)]
-        return split_tokens(tokens)
+        return split_tokens(listen(audio[begin:end], begin / RATE))
 
     near, longest = 1.0 * RATE, 25 * RATE
     sentences, carry, i = [], None, 0
@@ -341,61 +406,7 @@ def merge_short(sentences):
     return merged
 
 
-# ---------------------------------------------------------------- 画面文字
-
-def load_ocr(strip=False):
-    """strip：只看字幕那一条画面。默认设置会把扁长的图放大很多倍，又慢又没必要。"""
-    from rapidocr_onnxruntime import RapidOCR
-    return RapidOCR(det_limit_side_len=1280, det_limit_type="max") if strip else RapidOCR()
-
-
-def columns(text):
-    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
-
-
-def read_boxes(ocr, image, least=0.5):
-    """识别一张图，返回 [(左, 上, 右, 下, 文字, 可信度)]。"""
-    result, _ = ocr(image, use_cls=False)  # 视频里的文字不会倒着，不用检查方向
-    boxes = []
-    for points, text, score in result or []:
-        score = float(score)
-        if score < least or not text.strip():
-            continue
-        xs, ys = [p[0] for p in points], [p[1] for p in points]
-        boxes.append((min(xs), min(ys), max(xs), max(ys), text.strip(), score))
-    return boxes
-
-
-def rows_of(boxes):
-    rows = []
-    for box in sorted(boxes, key=lambda b: b[1] + b[3]):
-        middle = (box[1] + box[3]) / 2
-        if rows:
-            last = rows[-1][-1]
-            if abs(middle - (last[1] + last[3]) / 2) < 0.5 * min(box[3] - box[1], last[3] - last[1]):
-                rows[-1].append(box)
-                continue
-        rows.append([box])
-    return [sorted(row) for row in rows]
-
-
-def layout_text(boxes):
-    """按文字在画面上的位置排版，尽量保留代码的缩进。"""
-    if not boxes:
-        return ""
-    left = min(b[0] for b in boxes)
-    widths = [(b[2] - b[0]) / columns(b[4]) for b in boxes if columns(b[4]) >= 4]
-    unit = statistics.median(widths) if widths else 12
-    lines = []
-    for row in rows_of(boxes):
-        line = ""
-        for box in row:
-            column = round((box[0] - left) / unit)
-            space = column - columns(line)
-            line += " " * (space if space > 0 else (1 if line else 0)) + box[4]
-        lines.append(line.rstrip())
-    return "\n".join(lines)
-
+# ---------------------------------------------------------------- 画面
 
 def small_gray(frame):
     return frame.reformat(width=640, height=360, format="gray").to_ndarray().astype(np.int16)
@@ -414,10 +425,10 @@ def save_picture(frame, path):
 
 def add_pictures(path, sentences, folder, with_ocr, progress):
     """给每句话配上说这句话时的画面。画面没变化时共用一张图。"""
-    ocr = load_ocr() if with_ocr else None
+    ocr = Ocr() if with_ocr else None
     # 取每句话靠后的位置：讲到后面时，代码通常已经写出来了
     times = [s["start"] + (s["end"] - s["start"]) * 0.7 for s in sentences]
-    last, name, screen = None, "", ""
+    last, name, code, screen = None, "", "", ""
     for k, frame in frames_at(path, times):
         gray = small_gray(frame)
         if not same_picture(last, gray):
@@ -425,8 +436,8 @@ def add_pictures(path, sentences, folder, with_ocr, progress):
             name = f"images/{k + 1:04d}.jpg"
             save_picture(frame, folder / name)
             if ocr:
-                screen = layout_text(read_boxes(ocr, frame.to_ndarray(format="bgr24")))
-        sentences[k].update(image=name, screen=screen)
+                code, screen = split_code(ocr.read(frame.to_ndarray(format="bgr24")))
+        sentences[k].update(image=name, code=code, screen=screen)
         progress((k + 1) / len(sentences))
     if last is None:
         raise UserError("读不出这个视频的画面")
@@ -450,7 +461,7 @@ def alike(a, b, least):
 
 def read_subtitles(path, area, folder, progress):
     """每半秒看一次画面，文字换了就算新的一句。"""
-    ocr = load_ocr(strip=area != "full")
+    ocr = Ocr(strip=area != "full")
     top, bottom = AREAS[area]
     # 字幕识别偶尔错一两个字，放宽一些；整个画面字多，多写一行代码也要算变化
     least = 0.93 if area == "full" else 0.75
@@ -464,7 +475,7 @@ def read_subtitles(path, area, folder, progress):
             name = f"images/{number:04d}.jpg"
             save_picture(current.pop("frame"), folder / name)
             current.pop("score")
-            items.append({**current, "image": name, "screen": ""})
+            items.append({**current, "image": name, "code": "", "screen": ""})
         current = None
 
     with open_media(path) as container:
@@ -488,7 +499,7 @@ def read_subtitles(path, area, folder, progress):
                 image = frame.to_ndarray(format="bgr24")
                 height, width = image.shape[:2]
                 image = np.ascontiguousarray(image[int(height * top):int(height * bottom)])
-                boxes = read_boxes(ocr, image, 0.6)
+                boxes = ocr.read(image, 0.6)
                 if area != "full":
                     # 字幕在中间，角落里的水印和时间不要
                     boxes = [b for b in boxes if b[0] < width * 0.55 and b[2] > width * 0.45]
@@ -533,16 +544,14 @@ def write_results(path, mode, items, folder):
         "mode": mode,
         "made": datetime.now().strftime("%Y-%m-%d %H:%M"),
         "items": [{"time": clock_text(i["start"]), "text": i["text"],
-                   "image": i["image"], "screen": i["screen"]} for i in items],
+                   "image": i["image"], "code": i["code"], "screen": i["screen"]} for i in items],
     }
-    page = (Path(__file__).parent / "viewer.html").read_text("utf-8")
-    payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
-    (folder / "index.html").write_text(page.replace("/*DATA*/null", payload), "utf-8")
+    save_page(folder, data)
     with open(folder / "文字表格.csv", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(["开始", "结束", "文字", "图片", "画面里的文字"])
+        writer.writerow(["开始", "结束", "文字", "图片", "画面里的代码", "画面里的其他文字"])
         for i in items:
-            writer.writerow([clock_text(i["start"]), clock_text(i["end"]), i["text"], i["image"], i["screen"]])
+            writer.writerow([clock_text(i["start"]), clock_text(i["end"]), i["text"], i["image"], i["code"], i["screen"]])
 
 
 def run(args):

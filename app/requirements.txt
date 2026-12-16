@@ -7,7 +7,7 @@ sherpa-onnx==2.0.4
 # 上面这些组件依赖的组件，固定版本，保证每台电脑装出来一样
 colorama==0.4.6
 flatbuffers==26.12.11
-onnxruntime==1.32.0
+onnxruntime-directml==1.24.4
 opencv-python==5.1.0.95
 packaging==26.4
 protobuf==7.37.0

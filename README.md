@@ -2,13 +2,14 @@
 
 选几个视频（MP4、FLV、MKV 等），自动把内容变成「一句话 + 对应画面」的图文笔记，适合拿来学编程课程。
 
-- **讲话内容**：把老师说的话转成一句一句的文字，每句配上当时的画面，画面里的代码也会识别出来，可以复制
+- **讲话内容**：把老师说的话转成一句一句的文字，每句配上当时的画面。中文里夹着英文术语也能听准
 - **画面字幕**：视频里本来就有字幕时，按字幕一句一句提取，每句配上对应画面
+- **画面里的代码**：按原来的缩进排好，去掉行号，可以直接复制
 - 全部在自己电脑上处理，视频不会上传
 
 ## 安装
 
-需要：64 位 Windows 10 或 11，约 1.5 GB 空闲空间。安装时要联网（一共下载约 450 MB），装好后不联网也能用。**不需要提前安装 Python。**
+需要：64 位 Windows 10 或 11，约 2.5 GB 空闲空间。安装时要联网（一共下载约 1.6 GB），装好后不联网也能用。**不需要提前安装 Python。**
 
 ### 第 1 步：下载代码
 
@@ -30,6 +31,7 @@ git clone https://github.com/4563599/video.git
 
 - 弹出「Windows 已保护你的电脑」时，点 **更多信息 → 仍要运行**
 - 中途断网或关掉了窗口，再双击一次就行，会接着装
+- 已经有一台装好的电脑时，可以把它的 `models` 文件夹先复制过来再安装，能少下载 1.4 GB
 
 所有组件都装在这个文件夹里，不会影响电脑上的其他软件。
 
@@ -48,18 +50,20 @@ git clone https://github.com/4563599/video.git
 
 ### 看结果
 
-结果是一个网页，左边是每句话，点哪句右边就显示哪句的画面。
+结果是一个网页，左边是每句话，点哪句，右边就显示当时画面里的代码和文字。
 
+- 图片默认不显示，点「**查看画面**」打开，再点图片可以放大
+- 编辑器里有行号时，代码会单独显示，菜单、文件列表这些收在「画面里的其他文字」里
 - 键盘 **↑ ↓** 切换上一句、下一句
 - 右上角可以搜索，讲的话和画面里的代码都能搜到
-- 点画面可以放大，画面里的代码可以一键复制
+- 点「复制」可以复制画面里的代码
 
 每个视频的结果保存在 `结果\视频名\` 文件夹里：
 
 | 文件 | 内容 |
 |---|---|
 | `index.html` | 图文笔记，双击用浏览器打开 |
-| `文字表格.csv` | 时间、文字、图片的对应表，可以用 Excel 打开 |
+| `文字表格.csv` | 时间、文字、图片、代码的对应表，可以用 Excel 打开 |
 | `images` | 画面截图 |
 
 想发给别人或换电脑看，把整个 `视频名` 文件夹一起复制过去。
@@ -78,13 +82,17 @@ git clone https://github.com/4563599/video.git
 
 **安装时模型下载失败**
 
-先多试几次，会接着下载。还是不行，就用浏览器下载下面三个文件，放进 `models` 文件夹，文件名按第一列改好，再双击 `安装.bat`。
+先多试几次，会接着下载。还是不行，就用浏览器或迅雷下载下面的文件，放进 `models` 文件夹，文件名按第一列改好，再双击 `安装.bat`，它会检查文件并补齐剩下的小文件。
 
-| 保存成的文件名 | 下载地址 |
-|---|---|
-| `sense_voice.int8.onnx` | <https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx> |
-| `tokens.txt` | <https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt> |
-| `silero_vad.onnx` | <https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx> |
+| 保存到 `models` 里的位置 | 大小 | 下载地址 |
+|---|---|---|
+| `qwen3_asr\decoder.int8.onnx` | 756 MB | <https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/model_0.6B/decoder.int8.onnx> |
+| `qwen3_asr\encoder.int8.onnx` | 182 MB | <https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/model_0.6B/encoder.int8.onnx> |
+| `qwen3_asr\conv_frontend.onnx` | 44 MB | <https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/model_0.6B/conv_frontend.onnx> |
+| `sense_voice.int8.onnx` | 239 MB | <https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx> |
+| `ocr_rec.onnx` | 77 MB | <https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.1/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx> |
+| `ocr_det.onnx` | 62 MB | <https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.1/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx> |
+| `silero_vad.onnx` | 1 MB | <https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx> |
 
 **提示「组件装好了，但运行不起来」**
 
@@ -96,11 +104,11 @@ git clone https://github.com/4563599/video.git
 
 **处理很慢**
 
-参考：4 核笔记本处理 10 分钟的视频，「讲话内容」大约要 3～4 分钟。去掉「同时识别画面里的代码和文字」的勾选会更快，截图照样有。
+参考：4 核笔记本处理 2 分钟的视频，「讲话内容」大约要 1 分半；电脑越好越快。识别画面会自动使用显卡（DirectX 12），不用设置；显卡用不了时改用处理器，结果一样，但会慢不少。去掉「同时识别画面里的代码和文字」的勾选会更快，截图照样有。
 
 **识别有错字**
 
-语音识别不能保证全对，专业词和英文单词更容易错，对照画面里的代码看就行。
+语音和代码识别都不能保证全对。读音相近的英文单词（比如 git 和 get）、代码里的 `l` 和 `1`、引号这类小符号最容易错，复制代码后先检查一遍，拿不准就点「查看画面」对照。
 
 **怎么卸载**
 
@@ -112,4 +120,4 @@ git clone https://github.com/4563599/video.git
 
 ## 用到的开源项目
 
-[SenseVoice](https://github.com/FunAudioLLM/SenseVoice) 和 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（语音识别）、[RapidOCR](https://github.com/RapidAI/RapidOCR)（画面文字识别）、[PyAV](https://github.com/PyAV-Org/PyAV)（读取视频）、[uv](https://github.com/astral-sh/uv)（安装工具）
+[Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR)、[SenseVoice](https://github.com/FunAudioLLM/SenseVoice) 和 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（语音识别）、[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) 和 [RapidOCR](https://github.com/RapidAI/RapidOCR)（画面文字识别）、[PyAV](https://github.com/PyAV-Org/PyAV)（读取视频）、[uv](https://github.com/astral-sh/uv)（安装工具）

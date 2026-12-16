@@ -63,16 +63,17 @@ try {
         Invoke-Uv venv runtime --python 3.11 --managed-python --clear
     }
 
-    Write-Host "`n[3/5] 安装识别组件（约 160 MB）"
+    Write-Host "`n[3/5] 安装识别组件（约 180 MB）"
+    # sync 会同时卸掉清单里没有的旧组件，避免新旧两个版本冲突
     $done = $false
     foreach ($index in 'https://pypi.org/simple/', 'https://pypi.tuna.tsinghua.edu.cn/simple/') {
         Write-Host "  $index"
-        & (Join-Path $tools 'uv.exe') pip install --python $python --only-binary :all: --index-url $index -r app\requirements.txt
+        & (Join-Path $tools 'uv.exe') pip sync --python $python --only-binary :all: --index-url $index app\requirements.txt
         if ($LASTEXITCODE -eq 0) { $done = $true; break }
     }
     if (-not $done) { throw '识别组件没有装上。请检查网络后重新运行「安装.bat」。' }
 
-    Write-Host "`n[4/5] 下载语音识别模型（约 240 MB）"
+    Write-Host "`n[4/5] 下载识别模型（约 1.4 GB，已经有的会跳过）"
     $name = 'csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main'
     Get-Verified (Join-Path $models 'sense_voice.int8.onnx') 'c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51' @(
         "https://huggingface.co/$name/model.int8.onnx", "https://hf-mirror.com/$name/model.int8.onnx")
@@ -80,6 +81,31 @@ try {
         "https://huggingface.co/$name/tokens.txt", "https://hf-mirror.com/$name/tokens.txt")
     Get-Verified (Join-Path $models 'silero_vad.onnx') '9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6' @(
         'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx')
+
+    # 中文语音识别：Qwen3-ASR 0.6B
+    New-Item -ItemType Directory -Force (Join-Path $models 'qwen3_asr\tokenizer') | Out-Null
+    $scope = 'https://www.modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master'
+    $name = 'csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25/resolve/main'
+    $files = [ordered]@{
+        'conv_frontend.onnx' = 'd22dc4423e0940e49884e903d2ea2f7e5567c14fc1aed97e4e26d6b8f208ef9e'
+        'encoder.int8.onnx' = '60748d3e6744a57c9c91e1b17424a6c2990567e8adceb0783940c03ed98fa9d9'
+        'decoder.int8.onnx' = '4f6885be5959ae26af3089d38ee7972c5fafbeeb1cf8d5e76eab6d8b61ca5771'
+        'tokenizer/merges.txt' = '8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5'
+        'tokenizer/tokenizer_config.json' = '4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c'
+        'tokenizer/vocab.json' = 'ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910'
+    }
+    foreach ($file in $files.Keys) {
+        $first = if ($file -like 'tokenizer/*') { "$scope/$file" } else { "$scope/model_0.6B/$file" }
+        Get-Verified (Join-Path $models "qwen3_asr\$($file.Replace('/', '\'))") $files[$file] @(
+            $first, "https://hf-mirror.com/$name/$file", "https://huggingface.co/$name/$file")
+    }
+
+    # 画面文字和代码识别：PP-OCRv6 中号
+    $scope = 'https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve'
+    Get-Verified (Join-Path $models 'ocr_det.onnx') '92078b7355007ccfffcd4c8cd441a3afd4538904d06881b29a155e1e679907c2' @(
+        "$scope/v3.10.1/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx", "$scope/master/onnx/PP-OCRv6/det/PP-OCRv6_det_medium.onnx")
+    Get-Verified (Join-Path $models 'ocr_rec.onnx') 'eef444829dbbe18d7fea59a3f6eb75647518d2b3a9568d27c92e42940204894b' @(
+        "$scope/v3.10.1/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx", "$scope/master/onnx/PP-OCRv6/rec/PP-OCRv6_rec_medium.onnx")
 
     Write-Host "`n[5/5] 检查能不能正常运行"
     & $python app\check.py
