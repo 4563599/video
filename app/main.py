@@ -11,12 +11,15 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import update
+
 APP = Path(__file__).resolve().parent
 ROOT = APP.parent
 RESULTS = ROOT / "结果"
 FORMATS = "*.mp4 *.flv *.mkv *.avi *.mov *.wmv *.webm *.m4v *.ts *.mpg *.mpeg *.3gp *.rmvb"
 LANGUAGES = {"自动判断": "auto", "中文": "zh", "英文": "en"}
 AREAS = {"底部": "bottom", "顶部": "top", "整个画面": "full"}
+CHECK_EVERY = 6 * 60 * 60 * 1000  # 软件一直开着时，每 6 小时检查一次新版本
 
 
 class Window:
@@ -28,6 +31,9 @@ class Window:
         self.stop_file = None
         self.running = False      # 用户要求继续处理
         self.active = False       # 有一个视频正在处理（停止后还要等它收尾）
+        self.updating = False     # 正在下载和替换新版本
+        self.offered = None       # 正在提示的新版本
+        self.skipped = None       # 用户点了「以后再说」的版本
         self.build()
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(100, self.read_events)
@@ -36,7 +42,7 @@ class Window:
 
     def build(self):
         root = self.root
-        root.title("视频提取")
+        root.title(f"视频提取 {update.current()['version']}")
         scale = root.winfo_fpixels("1i") / 96
         px = lambda n: round(n * scale)
         root.geometry(f"{px(860)}x{px(560)}")
@@ -47,18 +53,33 @@ class Window:
         style.configure("Treeview", rowheight=px(30))
         style.configure("TButton", padding=(px(12), px(4)))
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(1, weight=1)
+        root.rowconfigure(2, weight=1)
         pad = px(14)
 
+        color = {"background": "#dcecf7"}
+        self.banner = tk.Frame(root, **color)
+        self.banner.grid(row=0, sticky="ew")
+        self.banner.columnconfigure(0, weight=1)
+        self.banner_text = tk.Label(self.banner, **color, foreground="#18212b", font=font,
+                                    anchor="w", justify="left", wraplength=px(580))
+        self.banner_text.grid(sticky="ew", padx=(pad, px(8)), pady=px(8))
+        self.update_button = ttk.Button(self.banner, text="立即更新", command=self.start_update)
+        self.update_button.grid(row=0, column=1)
+        self.later_button = ttk.Button(self.banner, command=self.hide_banner)
+        self.later_button.grid(row=0, column=2, padx=(px(8), pad))
+        self.banner.grid_remove()
+
         top = ttk.Frame(root)
-        top.grid(sticky="ew", padx=pad, pady=(pad, px(8)))
+        top.grid(row=1, sticky="ew", padx=pad, pady=(pad, px(8)))
         ttk.Button(top, text="选择视频…", command=self.choose).pack(side="left")
         self.remove_button = ttk.Button(top, text="从列表移除", command=self.remove)
         self.remove_button.pack(side="left", padx=px(8))
         ttk.Button(top, text="打开结果文件夹", command=self.open_folder).pack(side="right")
+        self.check_button = ttk.Button(top, text="检查更新", command=lambda: self.check_update(True))
+        self.check_button.pack(side="right", padx=px(8))
 
         middle = ttk.Frame(root)
-        middle.grid(row=1, sticky="nsew", padx=pad)
+        middle.grid(row=2, sticky="nsew", padx=pad)
         middle.columnconfigure(0, weight=1)
         middle.rowconfigure(0, weight=1)
         self.table = ttk.Treeview(middle, columns=("name", "state"), show="headings")
@@ -74,7 +95,7 @@ class Window:
         self.table.bind("<<TreeviewSelect>>", lambda e: self.refresh())
 
         options = ttk.Frame(root)
-        options.grid(row=2, sticky="ew", padx=pad, pady=px(12))
+        options.grid(row=3, sticky="ew", padx=pad, pady=px(12))
         self.mode = tk.StringVar(value="speech")
         ttk.Label(options, text="文字来源").grid(row=0, column=0, sticky="w", padx=(0, px(12)))
         ttk.Radiobutton(options, text="讲话内容", variable=self.mode, value="speech",
@@ -98,7 +119,7 @@ class Window:
         self.area.pack(side="left", padx=px(8))
 
         bottom = ttk.Frame(root)
-        bottom.grid(row=3, sticky="ew", padx=pad, pady=(0, pad))
+        bottom.grid(row=4, sticky="ew", padx=pad, pady=(0, pad))
         bottom.columnconfigure(0, weight=1)
         self.note = ttk.Label(bottom, anchor="w", justify="left", wraplength=px(480))
         self.note.grid(row=0, column=0, sticky="ew", padx=(0, px(12)))
@@ -116,7 +137,9 @@ class Window:
         self.ocr_box.configure(state="normal" if speech else "disabled")
         self.area.configure(state="disabled" if speech else "readonly")
         waiting = any(j["state"] in ("waiting", "failed") for j in self.jobs.values())
-        if self.active and not self.running:
+        if self.updating:
+            self.start_button.configure(state="disabled")
+        elif self.active and not self.running:
             self.start_button.configure(text="正在停止…", state="disabled")
         else:
             self.start_button.configure(text="停止" if self.running else "开始提取",
@@ -137,6 +160,87 @@ class Window:
     def update_job(self, row, state, message):
         self.jobs[row].update(state=state, message=message)
         self.table.set(row, "state", message)
+        self.refresh()
+
+    # ------------------------------------------------------------ 更新
+
+    def show_banner(self, text, can_update):
+        self.banner_text.configure(text=text)
+        self.later_button.configure(text="以后再说" if can_update else "知道了")
+        self.update_button.grid() if can_update else self.update_button.grid_remove()
+        self.banner.grid()
+
+    def hide_banner(self):
+        self.skipped = self.offered
+        self.banner.grid_remove()
+
+    def auto_check(self):
+        self.check_update(False)
+        self.root.after(CHECK_EVERY, self.auto_check)
+
+    def check_update(self, manual):
+        """manual：用户自己点的，没有新版本或连不上时也要告诉他。"""
+        if self.updating:
+            return
+        if manual:
+            self.check_button.configure(state="disabled", text="正在检查…")
+
+        def job():
+            try:
+                event = {"type": "latest", "info": update.latest()}
+            except update.UpdateError as e:
+                event = {"type": "check_failed", "message": str(e)}
+            self.events.put((None, {**event, "manual": manual}))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def checked(self, event):
+        if event["manual"]:
+            self.check_button.configure(state="normal", text="检查更新")
+        if self.updating:
+            return
+        if event["type"] == "check_failed":
+            if event["manual"]:
+                messagebox.showinfo("检查更新", event["message"], parent=self.root)
+            return
+        info = event["info"]
+        if not update.is_newer(info):
+            if event["manual"]:
+                messagebox.showinfo("检查更新", f"已经是最新版本（{update.current()['version']}）", parent=self.root)
+        elif event["manual"] or info["version"] != self.skipped:
+            self.offered = info["version"]
+            self.show_banner(f"发现新版本 {info['version']}：{'；'.join(info['notes'])}", True)
+
+    def start_update(self):
+        if self.active or self.running:
+            messagebox.showinfo("更新", "正在处理视频。请等处理完，或者先点「停止」，再更新。", parent=self.root)
+            return
+        self.updating = True
+        self.update_button.configure(state="disabled", text="正在更新…")
+        self.later_button.configure(state="disabled")
+        self.refresh()
+
+        def job():
+            try:
+                event = {"type": "updated", "needs_install": update.install()}
+            except update.UpdateError as e:
+                event = {"type": "update_failed", "message": str(e)}
+            except Exception as e:
+                event = {"type": "update_failed", "message": f"更新时出错：{type(e).__name__}: {e}"}
+            self.events.put((None, event))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def update_finished(self, event):
+        if event["type"] == "updated":
+            videos = [j["path"] for j in self.jobs.values() if j["state"] in ("waiting", "failed")]
+            update.restart(event["needs_install"], videos)
+            self.root.destroy()
+            return
+        self.updating = False
+        self.update_button.configure(state="normal", text="重新更新")
+        self.later_button.configure(state="normal")
+        self.show_banner(event["message"], True)
         self.refresh()
 
     # ------------------------------------------------------------ 操作
@@ -244,7 +348,13 @@ class Window:
         while not self.events.empty():
             row, event = self.events.get()
             kind = event["type"]
-            if kind == "progress":
+            if kind in ("latest", "check_failed"):
+                self.checked(event)
+            elif kind in ("updated", "update_failed"):
+                self.update_finished(event)
+                if kind == "updated":
+                    return
+            elif kind == "progress":
                 self.meter["value"] = event["value"]
                 self.update_job(row, "running", f"{event['label']}（{event['value']:.0%}）")
             elif kind == "done":
@@ -265,6 +375,9 @@ class Window:
         self.root.after(100, self.read_events)
 
     def close(self):
+        if self.updating:
+            messagebox.showinfo("更新", "正在更新，请稍等一下。", parent=self.root)
+            return
         if self.process:
             if not messagebox.askokcancel("视频提取", "正在处理视频，关闭后这个视频需要重新处理。确定关闭吗？",
                                           parent=self.root):
@@ -281,6 +394,10 @@ def main():
     root = tk.Tk()
     window = Window(root)
     window.add(p for p in sys.argv[1:] if Path(p).is_file())
+    if "--updated" in sys.argv:
+        info = update.current()
+        window.show_banner(f"已更新到 {info['version']}：{'；'.join(info['notes'])}", False)
+    root.after(1000, window.auto_check)
     root.mainloop()
 
 

@@ -1,3 +1,6 @@
 * text=auto eol=lf
 *.bat text eol=crlf
 *.ps1 text eol=crlf
+# 发布工具只在开发的电脑上用，下载的 ZIP 和在线更新里不带
+/app/publish.py export-ignore
+/发布新版本.bat export-ignore

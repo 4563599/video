@@ -6,4 +6,5 @@
 !/app/
 !/安装.bat
 !/启动.bat
+!/发布新版本.bat
 __pycache__/
