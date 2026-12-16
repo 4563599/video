@@ -13,10 +13,12 @@ from tkinter import filedialog, messagebox, ttk
 
 import update
 from folders import FORMATS, find_videos
-from pages import RESULTS, ROOT, refresh_pages
+from pages import KINDS, RESULTS, ROOT, finished, load, refresh_pages, result_file, save
 
 APP = Path(__file__).resolve().parent
 LANGUAGES = {"自动判断": "auto", "中文": "zh", "英文": "en"}
+FORMS = {"网页": ["html"], "Markdown": ["md"], "两种都要": ["html", "md"]}
+SETTINGS = ROOT / "设置.json"
 AREAS = {"底部": "bottom", "顶部": "top", "整个画面": "full"}
 CHECK_EVERY = 6 * 60 * 60 * 1000  # 软件一直开着时，每 6 小时检查一次新版本
 
@@ -26,10 +28,19 @@ def keep_awake(on):
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
 
 
+def saved_form():
+    """上次选的输出格式。"""
+    try:
+        form = json.loads(SETTINGS.read_text("utf-8"))["输出格式"]
+    except (OSError, ValueError, KeyError, TypeError):
+        form = None
+    return form if form in FORMS else "网页"
+
+
 class Window:
     def __init__(self, root):
         self.root = root
-        self.jobs = {}            # 列表行 -> {path, state, page, message, top, target}
+        self.jobs = {}            # 列表行 -> {path, state, message, result, summary, top, target}
         self.events = queue.Queue()
         self.process = None
         self.stop_file = None
@@ -126,6 +137,13 @@ class Window:
         self.area = ttk.Combobox(subtitle, values=list(AREAS), state="readonly", width=9)
         self.area.set("底部")
         self.area.pack(side="left", padx=px(8))
+        ttk.Label(options, text="输出格式").grid(row=2, column=0, sticky="w", padx=(0, px(12)), pady=(px(10), 0))
+        self.form = tk.StringVar(value=saved_form())
+        forms = ttk.Frame(options)
+        forms.grid(row=2, column=1, columnspan=2, sticky="w", pady=(px(10), 0))
+        for name in FORMS:
+            ttk.Radiobutton(forms, text=name, variable=self.form, value=name,
+                            command=self.change_form).pack(side="left", padx=(0, px(20)))
 
         bottom = ttk.Frame(root)
         bottom.grid(row=4, sticky="ew", padx=pad, pady=(0, pad))
@@ -155,7 +173,7 @@ class Window:
                                         state="normal" if self.running or waiting else "disabled")
         picked = [self.jobs[r] for r in self.table.selection()]
         self.open_button.configure(
-            state="normal" if len(picked) == 1 and picked[0]["state"] == "done" else "disabled")
+            state="normal" if len(picked) == 1 and picked[0]["result"] else "disabled")
         self.remove_button.configure(
             state="normal" if any(j["state"] != "running" for j in picked) else "disabled")
         current = next((j for j in self.jobs.values() if j["state"] == "running"), None)
@@ -176,6 +194,25 @@ class Window:
         self.jobs[row].update(state=state, message=message)
         self.table.set(row, "state", message)
         self.refresh()
+
+    def change_form(self):
+        try:
+            SETTINGS.write_text(json.dumps({"输出格式": self.form.get()}, ensure_ascii=False), "utf-8")
+        except OSError:
+            pass  # 记不住也不影响使用
+        for row, job in self.jobs.items():
+            if job["result"]:
+                self.settle(row)
+
+    def settle(self, row):
+        """提取完的视频：要的格式都有了就算完成，缺的等点「开始提取」时补上。"""
+        job = self.jobs[row]
+        lack = [k for k in FORMS[self.form.get()] if not result_file(job["result"], k).exists()]
+        if lack:
+            names = {"html": "网页", "md": " Markdown"}
+            self.update_job(row, "waiting", f"提取过，点「开始提取」补上{'和'.join(names[k] for k in lack)}")
+        else:
+            self.update_job(row, "done", job["summary"])
 
     # ------------------------------------------------------------ 更新
 
@@ -249,7 +286,7 @@ class Window:
     def update_finished(self, event):
         if event["type"] == "updated":
             chosen = dict.fromkeys(j["top"] or j["path"] for j in self.jobs.values()
-                                   if j["state"] in ("waiting", "failed"))
+                                   if j["state"] in ("waiting", "failed") and (j["top"] or not j["result"]))
             update.restart(event["needs_install"], chosen)
             self.root.destroy()
             return
@@ -293,8 +330,9 @@ class Window:
             messagebox.showinfo("选择文件夹", "这个文件夹和它的子文件夹里没有找到视频。", parent=self.root)
             return
         for row, job in self.jobs.items():
-            if job["state"] == "done" and job["target"] and not Path(job["page"]).exists():
-                self.update_job(row, "waiting", "等待")  # 结果被删掉了，重新提取
+            if job["result"] and job["target"] and not finished(job["result"]):
+                job["result"] = None  # 结果被删掉了，重新提取
+                self.update_job(row, "waiting", "等待")
         rows = self.add(event["videos"], event["top"])
         self.table.selection_set(())
         if rows:
@@ -310,12 +348,12 @@ class Window:
         for path, folder, target in videos:
             if target in targets or not target and str(path) in active:
                 continue
-            page = target / "index.html" if target else None
-            done = bool(page and page.exists())
-            message = "以前提取过，双击打开" if done else "等待"
-            row = self.table.insert("", "end", values=(folder, path.name, message))
-            self.jobs[row] = {"path": str(path), "state": "done" if done else "waiting", "message": message,
-                              "page": page if done else None, "top": top, "target": target}
+            result = target if target and finished(target) else None
+            row = self.table.insert("", "end", values=(folder, path.name, "等待"))
+            self.jobs[row] = {"path": str(path), "state": "waiting", "message": "等待", "result": result,
+                              "summary": "以前提取过，双击打开", "top": top, "target": target}
+            if result:
+                self.settle(row)
             rows.append(row)
         self.refresh()
         return rows
@@ -333,13 +371,17 @@ class Window:
 
     def open_result(self):
         picked = self.table.selection()
-        if len(picked) != 1 or self.jobs[picked[0]]["state"] != "done":
+        if len(picked) != 1 or not self.jobs[picked[0]]["result"]:
             return
-        page = self.jobs[picked[0]]["page"]
-        if Path(page).exists():
-            os.startfile(page)
-        else:
+        files = [result_file(self.jobs[picked[0]]["result"], k) for k in (*FORMS[self.form.get()], *KINDS)]
+        file = next((f for f in files if f.exists()), None)
+        if not file:
             messagebox.showinfo("视频提取", "这份结果已经被移走或删除了。", parent=self.root)
+            return
+        try:
+            os.startfile(file)
+        except OSError:  # 电脑上没有能打开 Markdown 的软件，就在文件夹里指给用户看
+            subprocess.Popen(f'explorer /select,"{file}"')
 
     def start_or_stop(self):
         if self.running:
@@ -371,11 +413,18 @@ class Window:
             self.refresh()
             return
         keep_awake(True)
+        job = self.jobs[row]
+        if job["result"] and finished(job["result"]):
+            self.add_form(row)
+            self.root.after(1, self.next_job)
+            return
+        job["result"] = None
         self.stop_file = os.path.join(tempfile.gettempdir(), f"video-extract-{os.getpid()}-{row}.stop")
         Path(self.stop_file).unlink(missing_ok=True)
         command = [sys.executable.replace("pythonw.exe", "python.exe"), str(APP / "extract.py"),
                    self.jobs[row]["path"], "--mode", self.mode.get(),
                    "--language", LANGUAGES[self.language.get()], "--area", AREAS[self.area.get()],
+                   "--formats", *FORMS[self.form.get()],
                    "--stop-file", self.stop_file]
         if self.jobs[row]["target"]:
             command += ["--save-to", str(self.jobs[row]["target"])]
@@ -389,6 +438,18 @@ class Window:
         self.meter["value"] = 0
         self.update_job(row, "running", "正在启动…")
         threading.Thread(target=self.work, args=(row, command), daemon=True).start()
+
+    def add_form(self, row):
+        """提取过的视频不用重新识别，直接用以前的结果写成另一种格式。"""
+        job = self.jobs[row]
+        try:
+            kinds = [k for k in FORMS[self.form.get()] if not result_file(job["result"], k).exists()]
+            save(job["result"], load(job["result"]), kinds)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.update_job(row, "failed", "以前的结果读不出来。请先删掉它的结果文件夹，再重新提取")
+            return
+        self.meter["value"] = 1
+        self.settle(row)
 
     def work(self, row, command):
         """在后台线程里运行 extract.py，把进度放进队列。"""
@@ -431,8 +492,8 @@ class Window:
                 self.update_job(row, "running", f"{event['label']}（{event['value']:.0%}）")
             elif kind == "done":
                 self.meter["value"] = 1
-                self.jobs[row]["page"] = event["page"]
-                self.update_job(row, "done", f"完成，共 {event['count']} 句，双击打开")
+                self.jobs[row].update(result=Path(event["folder"]), summary=f"完成，共 {event['count']} 句，双击打开")
+                self.settle(row)
             elif kind == "stopped":
                 self.meter["value"] = 0
                 self.update_job(row, "waiting", "已停止，点「开始提取」会重新处理")

@@ -47,8 +47,13 @@ h1 { margin: 0; font-size: 17px; font-weight: 600; overflow: hidden; text-overfl
 mark { background: var(--mark); color: inherit; border-radius: 2px; }
 main { overflow-y: auto; padding: 20px; min-width: 0; }
 main > * { max-width: 1240px; margin-inline: auto; }
-#shot { display: block; width: 100%; margin-bottom: 16px; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: #000; cursor: zoom-in; overflow: hidden; }
-#shot img { display: block; width: 100%; max-height: 62vh; object-fit: contain; }
+#view { margin-bottom: 16px; --tall: 85vh; }
+#view.small { --tall: 32vh; }
+#sizes { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; color: var(--muted); font-size: 14px; }
+.tool[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--pick); }
+/* --shape 是图片的宽高比：尽量占满宽度，又不超过 --tall 的高度 */
+#shot { display: block; width: min(100%, calc(var(--tall) * var(--shape, 1.78))); padding: 0; border: 1px solid var(--line); border-radius: 6px; background: #000; cursor: zoom-in; overflow: hidden; }
+#shot img { display: block; width: 100%; }
 .said { display: flex; gap: 12px; align-items: flex-start; padding-bottom: 16px; }
 .said p { flex: 1; margin: 0; font-size: 20px; line-height: 1.6; white-space: pre-wrap; }
 .said time { color: var(--muted); font-variant-numeric: tabular-nums; line-height: 32px; }
@@ -73,7 +78,8 @@ dialog img { width: 100%; height: 100%; object-fit: contain; }
   body { grid-template: auto minmax(0, 1fr) 40vh / minmax(0, 1fr); }
   main { grid-row: 2; padding: 12px; }
   #list { grid-row: 3; border-right: 0; border-top: 1px solid var(--line); }
-  #shot img { max-height: 34vh; }
+  #view { --tall: 50vh; }
+  #view.small { --tall: 16vh; }
   .said { flex-wrap: wrap; gap: 8px; }
   .said p { flex-basis: 100%; order: 1; font-size: 17px; }
 }
@@ -88,11 +94,17 @@ dialog img { width: 100%; height: 100%; object-fit: contain; }
 <main>
   <div class="said">
     <time id="time"></time><p id="text"></p>
-    <button id="peek" class="tool" type="button" aria-controls="shot">查看画面</button>
+    <button id="peek" class="tool" type="button" aria-controls="view">查看画面</button>
     <button id="prev" class="tool" type="button" title="键盘 ↑">上一句</button>
     <button id="next" class="tool" type="button" title="键盘 ↓">下一句</button>
   </div>
-  <button id="shot" type="button" title="点击放大" hidden><img id="image" alt=""></button>
+  <div id="view" hidden>
+    <div id="sizes" role="group" aria-label="图片大小">图片大小
+      <button id="small" class="tool" type="button">小图</button>
+      <button id="big" class="tool" type="button">大图</button>
+    </div>
+    <button id="shot" type="button" title="点击全屏"><img id="image" alt=""></button>
+  </div>
   <section id="screen">
     <div><h2 id="kind"></h2><button id="copy" class="tool" type="button">复制</button></div>
     <pre id="code"></pre>
@@ -184,9 +196,20 @@ function show(i) {
 
 function showPicture(open) {
   if (open) $("image").src = $("large").src = items[at].image;
-  $("shot").hidden = !open;
+  $("view").hidden = !open;
   $("peek").textContent = open ? "收起画面" : "查看画面";
   $("peek").setAttribute("aria-expanded", open);
+}
+
+function setSize(size) {
+  $("view").classList.toggle("small", size === "small");
+  $("small").setAttribute("aria-pressed", size === "small");
+  $("big").setAttribute("aria-pressed", size !== "small");
+}
+
+function chooseSize(size) {
+  setSize(size);
+  try { localStorage.setItem("图片大小", size); } catch {}  // 记不住也不影响看
 }
 
 function move(step) {
@@ -197,7 +220,10 @@ function move(step) {
 $("prev").onclick = () => move(-1);
 $("next").onclick = () => move(1);
 $("search").oninput = fillList;
-$("peek").onclick = () => showPicture($("shot").hidden);
+$("peek").onclick = () => showPicture($("view").hidden);
+$("small").onclick = () => chooseSize("small");
+$("big").onclick = () => chooseSize("big");
+$("image").onload = () => $("view").style.setProperty("--shape", $("image").naturalWidth / $("image").naturalHeight);
 $("shot").onclick = () => $("zoom").showModal();
 $("zoom").onclick = () => $("zoom").close();
 $("copy").onclick = async () => {
@@ -219,6 +245,9 @@ addEventListener("keydown", e => {
   e.preventDefault();
   move(e.key === "ArrowDown" ? 1 : -1);
 });
+let size = "big";
+try { size = localStorage.getItem("图片大小") || size; } catch {}
+setSize(size);
 fillList();
 </script>
 </body>
