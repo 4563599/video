@@ -1,11 +1,12 @@
 """在线更新：到 GitHub 查有没有新版本，下载后替换软件自己的文件。"""
 import io
 import json
-import os
 import re
+import ssl
 import subprocess
 import sys
 import urllib.request
+import winreg
 import zipfile
 from pathlib import Path
 
@@ -17,13 +18,11 @@ VERSION_URLS = [
     f"https://api.github.com/repos/{REPO}/contents/app/version.json",
 ]
 ZIP_URL = f"https://github.com/{REPO}/archive/refs/heads/main.zip"
-READY = ROOT / "runtime" / "installed.txt"
-# 这些是组件、模型和用户的数据，更新时绝不能碰
-PROTECTED = {"runtime", "python", "models", "tools", "结果", ".git"}
+EXE = "视频提取.exe"
 REQUIRED = {"app/main.py", "app/extract.py", "app/ocr.py", "app/layout.py", "app/pages.py", "app/folders.py",
-            "app/update.py", "app/install.ps1", "app/requirements.txt", "app/version.json", "启动.bat"}
-# 这些文件变了，说明组件或模型有变化，要重新运行安装
-NEEDS_INSTALL = ("app/requirements.txt", "app/install.ps1")
+            "app/update.py", "app/components.py", "app/check.py", "app/viewer.html", "app/icon.ico",
+            "app/requirements.txt", "app/version.json", EXE}
+REGISTRY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\VideoExtract"  # 安装程序写的
 
 
 class UpdateError(Exception):
@@ -54,10 +53,19 @@ def is_newer(info):
     return number(info) > number(current())
 
 
+def open_url(url, headers, timeout):
+    context = ssl.create_default_context()
+    try:  # 新装的 Windows 可能还缺根证书，用 pip 自带的补上
+        from pip._vendor import certifi
+        context.load_verify_locations(certifi.where())
+    except (ImportError, OSError):
+        pass
+    request = urllib.request.Request(url, headers={"User-Agent": "video-extract", **headers})
+    return urllib.request.urlopen(request, timeout=timeout, context=context)
+
+
 def fetch(url, limit):
-    request = urllib.request.Request(url, headers={
-        "User-Agent": "video-extract", "Accept": "application/vnd.github.raw, */*", "Cache-Control": "no-cache"})
-    with urllib.request.urlopen(request, timeout=20) as response:
+    with open_url(url, {"Accept": "application/vnd.github.raw, */*", "Cache-Control": "no-cache"}, 20) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
         raise UpdateError("下载到的文件大小不对，已取消更新")
@@ -74,6 +82,11 @@ def latest():
     raise UpdateError("连不上 GitHub，请检查网络后再试")
 
 
+def wanted(name):
+    """只更新软件自己的文件，组件、模型和用户的数据绝不能碰。说明和 .bat 只有原来就有时才更新。"""
+    return name.startswith("app/") or name == EXE or "/" not in name and (ROOT / name).exists()
+
+
 def unpack(data):
     """检查下载的压缩包，返回 {相对路径: 内容}。有任何不对就不更新。"""
     files = {}
@@ -86,7 +99,7 @@ def unpack(data):
                 parts = name.split("/")
                 if "" in parts or ".." in parts or "\\" in name or ":" in name:
                     raise ValueError(name)
-                if parts[0] not in PROTECTED:
+                if wanted(name):
                     files[name] = package.read(item)
         if not REQUIRED <= files.keys():
             raise ValueError("缺少文件")
@@ -121,10 +134,6 @@ def replace(files):
         raise UpdateError(f"替换文件时出错，已恢复成原来的版本（{e.strerror}）") from None
 
 
-def contents(names):
-    return [(ROOT / n).read_bytes() if (ROOT / n).exists() else None for n in names]
-
-
 def pull():
     """用 git clone 安装的，用 Git 更新。自己改过的文件不会被覆盖。"""
     try:
@@ -138,8 +147,7 @@ def pull():
 
 
 def install():
-    """下载并替换成最新版本，返回是否需要重新安装组件。"""
-    old = contents(NEEDS_INSTALL)
+    """下载并替换成最新版本。组件和模型有变化时，新版本打开后会自己补齐，见 components.py。"""
     if (ROOT / ".git").exists():
         pull()
     else:
@@ -148,15 +156,17 @@ def install():
         except OSError:
             raise UpdateError("下载更新失败，请检查网络后再试") from None
         replace(unpack(data))
-    changed = contents(NEEDS_INSTALL) != old
-    if changed:
-        READY.unlink(missing_ok=True)
-    return changed
 
 
-def restart(needs_install, videos):
-    """启动新版本。组件有变化时由 启动.bat 先装好再打开。"""
-    if needs_install:
-        os.startfile(ROOT / "启动.bat", arguments="--updated", cwd=ROOT)
-    else:
-        subprocess.Popen([sys.executable, str(APP / "main.py"), "--updated", *videos], cwd=ROOT)
+def restart(videos):
+    subprocess.Popen([sys.executable, str(APP / "main.py"), "--updated", *videos], cwd=ROOT)
+
+
+def register():
+    """在线更新后，让 Windows 的「应用」列表也显示新版本号。"""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            if Path(winreg.QueryValueEx(key, "InstallLocation")[0]) == ROOT:
+                winreg.SetValueEx(key, "DisplayVersion", 0, winreg.REG_SZ, current()["version"])
+    except OSError:
+        pass  # 不是用安装程序装的

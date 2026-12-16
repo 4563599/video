@@ -11,6 +11,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+import components
 import update
 from folders import FORMATS, find_videos
 from pages import KINDS, RESULTS, ROOT, finished, load, refresh_pages, result_file, save
@@ -48,6 +49,9 @@ class Window:
         self.running = False      # 用户要求继续处理
         self.active = False       # 有一个视频正在处理（停止后还要等它收尾）
         self.updating = False     # 正在下载和替换新版本
+        self.ready = False        # 组件和模型都齐了，可以提取
+        self.setup = ""           # 正在准备："packages" 换组件，不能打断；"models" 下载模型，可以暂停；"check" 检查
+        self.pause = threading.Event()
         self.offered = None       # 正在提示的新版本
         self.skipped = None       # 用户点了「以后再说」的版本
         self.build()
@@ -59,6 +63,10 @@ class Window:
     def build(self):
         root = self.root
         root.title(f"视频提取 {update.current()['version']}")
+        try:
+            root.iconbitmap(default=str(APP / "icon.ico"))
+        except tk.TclError:
+            pass
         scale = root.winfo_fpixels("1i") / 96
         px = lambda n: round(n * scale)
         root.geometry(f"{px(860)}x{px(560)}")
@@ -69,7 +77,7 @@ class Window:
         style.configure("Treeview", rowheight=px(30))
         style.configure("TButton", padding=(px(12), px(4)))
         root.columnconfigure(0, weight=1)
-        root.rowconfigure(2, weight=1)
+        root.rowconfigure(3, weight=1)
         pad = px(14)
 
         color = {"background": "#dcecf7"}
@@ -85,8 +93,20 @@ class Window:
         self.later_button.grid(row=0, column=2, padx=(px(8), pad))
         self.banner.grid_remove()
 
+        self.setup_panel = tk.Frame(root, **color)
+        self.setup_panel.grid(row=1, sticky="ew")
+        self.setup_panel.columnconfigure(0, weight=1)
+        self.setup_text = tk.Label(self.setup_panel, **color, foreground="#18212b", font=font,
+                                   anchor="w", justify="left", wraplength=px(640))
+        self.setup_text.grid(sticky="ew", padx=(pad, px(8)), pady=(px(10), px(4)))
+        self.setup_meter = ttk.Progressbar(self.setup_panel, maximum=1)
+        self.setup_meter.grid(row=1, sticky="ew", padx=(pad, px(8)), pady=(0, px(12)))
+        self.setup_button = ttk.Button(self.setup_panel, command=self.pause_or_prepare)
+        self.setup_button.grid(row=0, column=1, rowspan=2, padx=(px(8), pad))
+        self.setup_panel.grid_remove()
+
         top = ttk.Frame(root)
-        top.grid(row=1, sticky="ew", padx=pad, pady=(pad, px(8)))
+        top.grid(row=2, sticky="ew", padx=pad, pady=(pad, px(8)))
         ttk.Button(top, text="选择视频…", command=self.choose).pack(side="left")
         self.folder_button = ttk.Button(top, text="选择文件夹…", command=self.choose_folder)
         self.folder_button.pack(side="left", padx=(px(8), 0))
@@ -97,7 +117,7 @@ class Window:
         self.check_button.pack(side="right", padx=px(8))
 
         middle = ttk.Frame(root)
-        middle.grid(row=2, sticky="nsew", padx=pad)
+        middle.grid(row=3, sticky="nsew", padx=pad)
         middle.columnconfigure(0, weight=1)
         middle.rowconfigure(0, weight=1)
         self.table = ttk.Treeview(middle, columns=("folder", "name", "state"), show="headings")
@@ -115,7 +135,7 @@ class Window:
         self.table.bind("<<TreeviewSelect>>", lambda e: self.refresh())
 
         options = ttk.Frame(root)
-        options.grid(row=3, sticky="ew", padx=pad, pady=px(12))
+        options.grid(row=4, sticky="ew", padx=pad, pady=px(12))
         self.mode = tk.StringVar(value="speech")
         ttk.Label(options, text="文字来源").grid(row=0, column=0, sticky="w", padx=(0, px(12)))
         ttk.Radiobutton(options, text="讲话内容", variable=self.mode, value="speech",
@@ -146,7 +166,7 @@ class Window:
                             command=self.change_form).pack(side="left", padx=(0, px(20)))
 
         bottom = ttk.Frame(root)
-        bottom.grid(row=4, sticky="ew", padx=pad, pady=(0, pad))
+        bottom.grid(row=5, sticky="ew", padx=pad, pady=(0, pad))
         bottom.columnconfigure(0, weight=1)
         self.note = ttk.Label(bottom, anchor="w", justify="left", wraplength=px(480))
         self.note.grid(row=0, column=0, sticky="ew", padx=(0, px(12)))
@@ -164,7 +184,7 @@ class Window:
         self.ocr_box.configure(state="normal" if speech else "disabled")
         self.area.configure(state="disabled" if speech else "readonly")
         waiting = any(j["state"] in ("waiting", "failed") for j in self.jobs.values())
-        if self.updating:
+        if self.updating or not self.ready:
             self.start_button.configure(state="disabled")
         elif self.active and not self.running:
             self.start_button.configure(text="正在停止…", state="disabled")
@@ -213,6 +233,57 @@ class Window:
             self.update_job(row, "waiting", f"提取过，点「开始提取」补上{'和'.join(names[k] for k in lack)}")
         else:
             self.update_job(row, "done", job["summary"])
+
+    # ------------------------------------------------------------ 组件和模型
+
+    def prepare(self):
+        """在后台检查组件和模型，缺的就下载。这时可以先选视频，准备好了才能提取。"""
+        self.setup = "check"
+        self.pause.clear()
+
+        def report(text, value=0, state="check"):
+            self.events.put((None, {"type": "setup", "text": text, "value": value, "state": state}))
+
+        def job():
+            keep_awake(True)  # 只在这个线程里有效，线程结束就恢复
+            try:
+                components.prepare(report, self.pause.is_set)
+                event = {"type": "ready"}
+            except components.Paused:
+                event = {"type": "setup_stopped", "message": "识别模型还没有下载完，下载完才能开始提取。"}
+            except update.UpdateError as e:
+                event = {"type": "setup_stopped", "message": str(e)}
+            except Exception as e:
+                event = {"type": "setup_stopped", "message": f"准备组件时出错：{type(e).__name__}: {e}"}
+            self.events.put((None, event))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def pause_or_prepare(self):
+        self.setup_button.configure(state="disabled")
+        if self.setup:
+            self.pause.set()
+        else:
+            self.prepare()
+
+    def show_setup(self, event):
+        if event["type"] == "ready":
+            self.setup = ""
+            self.ready = True
+            self.setup_panel.grid_remove()
+            self.refresh()
+            return
+        if event["type"] == "setup_stopped":
+            self.setup = ""
+            self.setup_text.configure(text=event["message"])
+            self.setup_button.configure(text="继续", state="normal")
+        else:
+            self.setup = event["state"]
+            self.setup_text.configure(text=event["text"])
+            self.setup_button.configure(
+                text="暂停", state="normal" if self.setup == "models" and not self.pause.is_set() else "disabled")
+            self.setup_meter["value"] = event["value"]
+        self.setup_panel.grid()
 
     # ------------------------------------------------------------ 更新
 
@@ -267,6 +338,9 @@ class Window:
         if self.active or self.running:
             messagebox.showinfo("更新", "正在处理视频。请等处理完，或者先点「停止」，再更新。", parent=self.root)
             return
+        if self.setup:
+            messagebox.showinfo("更新", "正在准备组件和模型。请等完成，或者先点「暂停」，再更新。", parent=self.root)
+            return
         self.updating = True
         self.update_button.configure(state="disabled", text="正在更新…")
         self.later_button.configure(state="disabled")
@@ -274,7 +348,8 @@ class Window:
 
         def job():
             try:
-                event = {"type": "updated", "needs_install": update.install()}
+                update.install()
+                event = {"type": "updated"}
             except update.UpdateError as e:
                 event = {"type": "update_failed", "message": str(e)}
             except Exception as e:
@@ -287,7 +362,7 @@ class Window:
         if event["type"] == "updated":
             chosen = dict.fromkeys(j["top"] or j["path"] for j in self.jobs.values()
                                    if j["state"] in ("waiting", "failed") and (j["top"] or not j["result"]))
-            update.restart(event["needs_install"], chosen)
+            update.restart(chosen)
             self.root.destroy()
             return
         self.updating = False
@@ -485,6 +560,8 @@ class Window:
                 self.update_finished(event)
                 if kind == "updated":
                     return
+            elif kind in ("setup", "setup_stopped", "ready"):
+                self.show_setup(event)
             elif kind == "found":
                 self.found(event)
             elif kind == "progress":
@@ -509,7 +586,7 @@ class Window:
         self.root.after(100, self.read_events)
 
     def close(self):
-        if self.updating:
+        if self.updating or self.setup == "packages":
             messagebox.showinfo("更新", "正在更新，请稍等一下。", parent=self.root)
             return
         if self.process:
@@ -525,8 +602,12 @@ def main():
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (AttributeError, OSError):
         pass
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("4563599.VideoExtract")  # 和快捷方式上的一样
+    ctypes.windll.kernel32.CreateMutexW(None, False, "VideoExtractRunning")  # 安装和卸载时用来判断软件开着没有
+    update.register()
     root = tk.Tk()
     window = Window(root)
+    window.prepare()
     window.add_videos(p for p in sys.argv[1:] if Path(p).is_file())
     for folder in filter(os.path.isdir, sys.argv[1:]):
         window.search(folder)
