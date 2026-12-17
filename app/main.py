@@ -14,12 +14,14 @@ from tkinter import filedialog, messagebox, ttk
 import components
 import update
 from folders import FORMATS, find_videos
-from pages import KINDS, RESULTS, ROOT, finished, load, refresh_pages, result_file, save
+from pages import KINDS, RESULTS, ROOT, change_pictures, finished, load, refresh_pages, result_file, save
 
 APP = Path(__file__).resolve().parent
 LANGUAGES = {"自动判断": "auto", "中文": "zh", "英文": "en"}
 FORMS = {"网页": ["html"], "Markdown": ["md"], "两种都要": ["html", "md"]}
+SIZES = {"大图": "big", "中图": "middle", "小图": "small"}
 SETTINGS = ROOT / "设置.json"
+CHOICES = {"输出格式": list(FORMS), "图片": ["显示", "隐藏"], "图片大小": list(SIZES)}  # 第一个是默认的
 AREAS = {"底部": "bottom", "顶部": "top", "整个画面": "full"}
 CHECK_EVERY = 6 * 60 * 60 * 1000  # 软件一直开着时，每 6 小时检查一次新版本
 
@@ -29,13 +31,13 @@ def keep_awake(on):
     ctypes.windll.kernel32.SetThreadExecutionState(0x80000001 if on else 0x80000000)
 
 
-def saved_form():
-    """上次选的输出格式。"""
+def saved_choices():
+    """上次选的输出格式和图片设置。"""
     try:
-        form = json.loads(SETTINGS.read_text("utf-8"))["输出格式"]
-    except (OSError, ValueError, KeyError, TypeError):
-        form = None
-    return form if form in FORMS else "网页"
+        saved = dict(json.loads(SETTINGS.read_text("utf-8")))
+    except (OSError, ValueError, TypeError):
+        saved = {}
+    return {key: saved.get(key) if saved.get(key) in names else names[0] for key, names in CHOICES.items()}
 
 
 class Window:
@@ -52,6 +54,7 @@ class Window:
         self.ready = False        # 组件和模型都齐了，可以提取
         self.setup = ""           # 正在准备："packages" 换组件，不能打断；"models" 下载模型，可以暂停；"check" 检查
         self.pause = threading.Event()
+        self.changing = False     # 正在修改以前的 Markdown 笔记
         self.offered = None       # 正在提示的新版本
         self.skipped = None       # 用户点了「以后再说」的版本
         self.build()
@@ -69,8 +72,8 @@ class Window:
             pass
         scale = root.winfo_fpixels("1i") / 96
         px = lambda n: round(n * scale)
-        root.geometry(f"{px(860)}x{px(560)}")
-        root.minsize(px(720), px(440))
+        root.geometry(f"{px(860)}x{px(600)}")
+        root.minsize(px(760), px(480))
         style = ttk.Style()
         font = ("Microsoft YaHei UI", 10)
         style.configure(".", font=font)
@@ -158,12 +161,29 @@ class Window:
         self.area.set("底部")
         self.area.pack(side="left", padx=px(8))
         ttk.Label(options, text="输出格式").grid(row=2, column=0, sticky="w", padx=(0, px(12)), pady=(px(10), 0))
-        self.form = tk.StringVar(value=saved_form())
+        saved = saved_choices()
+        self.form = tk.StringVar(value=saved["输出格式"])
         forms = ttk.Frame(options)
         forms.grid(row=2, column=1, columnspan=2, sticky="w", pady=(px(10), 0))
         for name in FORMS:
             ttk.Radiobutton(forms, text=name, variable=self.form, value=name,
                             command=self.change_form).pack(side="left", padx=(0, px(20)))
+        ttk.Label(options, text="Markdown 图片").grid(row=3, column=0, sticky="w", padx=(0, px(12)), pady=(px(10), 0))
+        self.picture = tk.StringVar(value=saved["图片"])
+        self.size = tk.StringVar(value=saved["图片大小"])
+        pictures = ttk.Frame(options)
+        pictures.grid(row=3, column=1, columnspan=2, sticky="w", pady=(px(10), 0))
+        radio = lambda name, variable: ttk.Radiobutton(pictures, text=name, variable=variable, value=name,
+                                                       command=self.change_picture)
+        self.show_radios = [radio(name, self.picture) for name in CHOICES["图片"]]
+        self.size_radios = [radio(name, self.size) for name in SIZES]
+        for button in self.show_radios:
+            button.pack(side="left", padx=(0, px(20)))
+        ttk.Separator(pictures, orient="vertical").pack(side="left", fill="y", padx=(0, px(20)), pady=px(2))
+        for button in self.size_radios:
+            button.pack(side="left", padx=(0, px(20)))
+        self.change_button = ttk.Button(pictures, text="应用到以前的笔记", command=self.change_notes)
+        self.change_button.pack(side="left")
 
         bottom = ttk.Frame(root)
         bottom.grid(row=5, sticky="ew", padx=pad, pady=(0, pad))
@@ -183,6 +203,12 @@ class Window:
         self.language.configure(state="readonly" if speech else "disabled")
         self.ocr_box.configure(state="normal" if speech else "disabled")
         self.area.configure(state="disabled" if speech else "readonly")
+        markdown = "md" in FORMS[self.form.get()]
+        for button in self.show_radios:
+            button.configure(state="normal" if markdown else "disabled")
+        for button in self.size_radios:
+            button.configure(state="normal" if markdown and self.picture.get() == "显示" else "disabled")
+        self.change_button.configure(state="normal" if markdown and not self.changing else "disabled")
         waiting = any(j["state"] in ("waiting", "failed") for j in self.jobs.values())
         if self.updating or not self.ready:
             self.start_button.configure(state="disabled")
@@ -215,14 +241,53 @@ class Window:
         self.table.set(row, "state", message)
         self.refresh()
 
-    def change_form(self):
+    def remember(self):
+        choices = {"输出格式": self.form.get(), "图片": self.picture.get(), "图片大小": self.size.get()}
         try:
-            SETTINGS.write_text(json.dumps({"输出格式": self.form.get()}, ensure_ascii=False), "utf-8")
+            SETTINGS.write_text(json.dumps(choices, ensure_ascii=False), "utf-8")
         except OSError:
             pass  # 记不住也不影响使用
+
+    def change_form(self):
+        self.remember()
         for row, job in self.jobs.items():
-            if job["result"]:
+            if job["result"] and job["state"] != "running":
                 self.settle(row)
+        self.refresh()
+
+    def picture_kind(self):
+        return SIZES[self.size.get()] if self.picture.get() == "显示" else "hide"
+
+    def change_picture(self):
+        self.remember()
+        self.refresh()
+
+    def change_notes(self):
+        """把以前生成的 Markdown 都改成现在选的图片设置。"""
+        self.changing = True
+        self.change_button.configure(text="正在修改…")
+        self.refresh()
+        picture = self.picture_kind()
+
+        def report(n, total):
+            if n % 10 == 0:
+                self.events.put((None, {"type": "changing", "text": f"正在修改 {n}/{total}…"}))
+
+        def job():
+            total, failed = change_pictures(picture, report)
+            self.events.put((None, {"type": "changed", "total": total, "failed": failed}))
+
+        threading.Thread(target=job, daemon=True).start()
+
+    def notes_changed(self, event):
+        self.changing = False
+        self.change_button.configure(text="应用到以前的笔记")
+        self.refresh()
+        total, failed = event["total"], event["failed"]
+        text = f"{total - len(failed)} 份 Markdown 笔记的图片已经改好。" if total else "结果文件夹里还没有 Markdown 笔记。"
+        if failed:
+            text += f"\n\n有 {len(failed)} 份没有改成，可能正在别的软件里打开，关掉后再试一次：\n" + "\n".join(f.name for f in failed[:8])
+        messagebox.showinfo("Markdown 图片", text, parent=self.root)
 
     def settle(self, row):
         """提取完的视频：要的格式都有了就算完成，缺的等点「开始提取」时补上。"""
@@ -490,8 +555,10 @@ class Window:
         keep_awake(True)
         job = self.jobs[row]
         if job["result"] and finished(job["result"]):
-            self.add_form(row)
-            self.root.after(1, self.next_job)
+            self.active = True
+            self.update_job(row, "running", "正在用以前的结果生成…")
+            kinds = [k for k in FORMS[self.form.get()] if not result_file(job["result"], k).exists()]
+            threading.Thread(target=self.add_form, args=(row, kinds, self.picture_kind()), daemon=True).start()
             return
         job["result"] = None
         self.stop_file = os.path.join(tempfile.gettempdir(), f"video-extract-{os.getpid()}-{row}.stop")
@@ -499,7 +566,7 @@ class Window:
         command = [sys.executable.replace("pythonw.exe", "python.exe"), str(APP / "extract.py"),
                    self.jobs[row]["path"], "--mode", self.mode.get(),
                    "--language", LANGUAGES[self.language.get()], "--area", AREAS[self.area.get()],
-                   "--formats", *FORMS[self.form.get()],
+                   "--formats", *FORMS[self.form.get()], "--picture", self.picture_kind(),
                    "--stop-file", self.stop_file]
         if self.jobs[row]["target"]:
             command += ["--save-to", str(self.jobs[row]["target"])]
@@ -514,17 +581,15 @@ class Window:
         self.update_job(row, "running", "正在启动…")
         threading.Thread(target=self.work, args=(row, command), daemon=True).start()
 
-    def add_form(self, row):
-        """提取过的视频不用重新识别，直接用以前的结果写成另一种格式。"""
-        job = self.jobs[row]
+    def add_form(self, row, kinds, picture):
+        """提取过的视频不用重新识别，在后台用以前的结果写成另一种格式。"""
+        folder = self.jobs[row]["result"]
         try:
-            kinds = [k for k in FORMS[self.form.get()] if not result_file(job["result"], k).exists()]
-            save(job["result"], load(job["result"]), kinds)
+            save(folder, load(folder), kinds, picture)
+            self.events.put((row, {"type": "added"}))
         except (OSError, ValueError, KeyError, TypeError):
-            self.update_job(row, "failed", "以前的结果读不出来。请先删掉它的结果文件夹，再重新提取")
-            return
-        self.meter["value"] = 1
-        self.settle(row)
+            self.events.put((row, {"type": "error", "message": "以前的结果读不出来。请先删掉它的结果文件夹，再重新提取"}))
+        self.events.put((row, {"type": "end"}))
 
     def work(self, row, command):
         """在后台线程里运行 extract.py，把进度放进队列。"""
@@ -564,6 +629,13 @@ class Window:
                 self.show_setup(event)
             elif kind == "found":
                 self.found(event)
+            elif kind == "changing":
+                self.change_button.configure(text=event["text"])
+            elif kind == "changed":
+                self.notes_changed(event)
+            elif kind == "added":
+                self.meter["value"] = 1
+                self.settle(row)
             elif kind == "progress":
                 self.meter["value"] = event["value"]
                 self.update_job(row, "running", f"{event['label']}（{event['value']:.0%}）")
@@ -580,10 +652,11 @@ class Window:
             elif kind == "end":
                 self.process = None
                 self.active = False
-                Path(self.stop_file).unlink(missing_ok=True)
-                self.stop_file = None
+                if self.stop_file:
+                    Path(self.stop_file).unlink(missing_ok=True)
+                    self.stop_file = None
                 self.next_job()
-        self.root.after(100, self.read_events)
+        self.root.after(30, self.read_events)
 
     def close(self):
         if self.updating or self.setup == "packages":

@@ -22,7 +22,7 @@ from PIL import Image
 
 from layout import layout_text, rows_of, split_code
 from ocr import Ocr
-from pages import KINDS, RESULTS, ROOT, result_file, save
+from pages import KINDS, PICTURES, RESULTS, ROOT, drop_shrunk, result_file, save
 
 RATE = 16000
 
@@ -542,7 +542,7 @@ def new_folder(path, place):
     return folder
 
 
-def write_results(path, mode, items, folder, kinds):
+def write_results(path, mode, items, folder, kinds, picture):
     data = {
         "title": Path(path).stem,
         "mode": mode,
@@ -555,7 +555,7 @@ def write_results(path, mode, items, folder, kinds):
         writer.writerow(["开始", "结束", "文字", "图片", "画面里的代码", "画面里的其他文字"])
         for i in items:
             writer.writerow([clock_text(i["start"]), clock_text(i["end"]), i["text"], i["image"], i["code"], i["screen"]])
-    save(folder, data, kinds)  # 最后写：有网页或 Markdown 就说明这个视频做完了
+    save(folder, data, kinds, picture)  # 最后写：有网页或 Markdown 就说明这个视频做完了
 
 
 def run(args):
@@ -563,7 +563,7 @@ def run(args):
     if not path.is_file():
         raise UserError("找不到这个视频文件")
     place = Path(args.save_to).resolve() if args.save_to else None
-    if place and max(len(str(place / "images" / "0001.jpg")), len(str(result_file(place, "md")))) > 259:
+    if place and max(len(str(place / "images" / "middle" / "0001.jpg")), len(str(result_file(place, "md")))) > 259:
         raise UserError("文件夹和视频的名字太长，超过了 Windows 的限制。请把软件移到短一点的位置，比如 D:\\video")
     os.chdir(ROOT)  # 模型用相对路径读取，避免中文目录出问题
     folder = None
@@ -579,7 +579,7 @@ def run(args):
         else:
             folder = new_folder(path, place)
             items = read_subtitles(path, args.area, folder, Progress("读取画面字幕", 0, 0.99))
-        write_results(path, args.mode, items, folder, args.formats)
+        write_results(path, args.mode, items, folder, args.formats, args.picture)
     except BaseException:
         if folder:
             remove_unfinished(folder)
@@ -589,6 +589,7 @@ def run(args):
 
 def remove_unfinished(folder):
     """只删除本次刚建立、还没完成的结果。"""
+    drop_shrunk(folder)
     for picture in (folder / "images").glob("*.jpg"):
         picture.unlink()
     for file in (folder / "文字表格.csv", *(result_file(folder, kind) for kind in KINDS)):
@@ -611,6 +612,7 @@ def main():
     parser.add_argument("--area", choices=list(AREAS), default="bottom")
     parser.add_argument("--no-ocr", dest="ocr", action="store_false")
     parser.add_argument("--formats", nargs="+", choices=KINDS, default=["html"])
+    parser.add_argument("--picture", choices=list(PICTURES), default="big", help="Markdown 里的图片")
     parser.add_argument("--save-to")
     parser.add_argument("--stop-file")
     args = parser.parse_args()

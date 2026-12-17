@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 
@@ -12,6 +13,10 @@ RESULTS = ROOT / "结果"
 PLACE = "/*DATA*/null"
 DATA = re.compile(r"^const data = (\{.*\});$", re.M)
 KINDS = ("html", "md")
+# Markdown 里的图片：隐藏、大图（原图）、中图和小图（最长边的像素）
+PICTURES = {"hide": None, "big": None, "middle": 640, "small": 360}
+# 上面几种写法都认得，换设置时只改图片，笔记里自己加的内容不动
+PICTURE = re.compile(r"(?:\[!\[|!\[|\[查看 )([\d:]+) 的画面\](?:\(images/(?:middle|small)/[^/()]+\)\])?\((images/[^/()]+)\)")
 
 
 def template():
@@ -28,14 +33,17 @@ def finished(folder):
     return any(result_file(folder, kind).exists() for kind in KINDS)
 
 
-def save(folder, data, kinds):
+def save(folder, data, kinds, picture="big"):
     for kind in kinds:
         if kind == "html":
             payload = json.dumps(data, ensure_ascii=False).replace("<", "\\u003c")
             text = template().replace(PLACE, payload)
         else:
-            text = markdown(data)
+            shrink(folder, {item["image"] for item in data["items"]}, picture)
+            text = markdown(data, picture)
         result_file(folder, kind).write_text(text, "utf-8", newline="\n")
+        if kind == "md":
+            drop_shrunk(folder, picture)
 
 
 def load(folder):
@@ -59,7 +67,66 @@ def plain(text):
     return re.sub(r"^([#>+=-]|\d+(?=[.)]))", lambda m: m[1] + "\\" if m[1].isdigit() else "\\" + m[1], text)
 
 
-def markdown(data):
+def picture_text(time, image, picture):
+    """缩小的图点一下可以打开原图。用的都是最普通的写法，各种笔记软件才都能显示。"""
+    if picture == "hide":
+        return f"[查看 {time} 的画面]({image})"
+    if not PICTURES[picture]:
+        return f"![{time} 的画面]({image})"
+    return f"[![{time} 的画面]({image.replace('images/', f'images/{picture}/')})]({image})"
+
+
+def shrink(folder, images, picture):
+    """按需要生成中图或小图，原图不变。"""
+    if not PICTURES[picture]:
+        return
+    from PIL import Image  # 只有这里用到，打开窗口时不用加载
+    place = Path(folder) / "images" / picture
+    place.mkdir(exist_ok=True)
+    for image in images:
+        source, target = Path(folder) / image, place / Path(image).name
+        if source.exists() and not target.exists():
+            with Image.open(source) as full:
+                full.thumbnail((PICTURES[picture],) * 2, Image.LANCZOS)
+                full.save(target.with_suffix(".tmp"), "JPEG", quality=88)
+            os.replace(target.with_suffix(".tmp"), target)
+
+
+def drop_shrunk(folder, keep=None):
+    """删掉不再用的中图或小图。"""
+    for kind, size in PICTURES.items():
+        if size and kind != keep:
+            shutil.rmtree(Path(folder) / "images" / kind, ignore_errors=True)
+
+
+def change_pictures(picture, report):
+    """把结果文件夹里的 Markdown 都改成同样的图片设置。report(第几份, 共几份)；返回 (共几份, 没改成的文件)。"""
+    notes, failed = [], []
+    for folder, inner, files in os.walk(RESULTS):
+        if "images" in inner:
+            inner.remove("images")
+            notes += [Path(folder) / name for name in files if name.endswith(".md")]
+    for n, note in enumerate(notes, 1):
+        report(n, len(notes))
+        new_file = note.with_name(note.name + ".tmp")
+        try:
+            text = note.read_bytes().decode("utf-8")
+            images = {image for _, image in PICTURE.findall(text)}
+            if not images:
+                continue
+            shrink(note.parent, images, picture)
+            new = PICTURE.sub(lambda m: picture_text(m[1], m[2], picture), text)
+            if new != text:
+                new_file.write_bytes(new.encode("utf-8"))
+                os.replace(new_file, note)
+            drop_shrunk(note.parent, picture)
+        except (OSError, ValueError):
+            new_file.unlink(missing_ok=True)
+            failed.append(note)
+    return len(notes), failed
+
+
+def markdown(data, picture="big"):
     """画面没变化的几句话放在一起，后面跟一张图和图里的代码。"""
     items = data["items"]
     parts = [f"# {plain(data['title'])}", f"共 {len(items)} 句，{data['made']} 提取"]
@@ -69,7 +136,7 @@ def markdown(data):
         parts.append(f"## {first['time']}" + (f" – {last['time']}" if len(group) > 1 else ""))
         for item in group:
             parts.append(plain(item["text"]) if len(group) == 1 else f"**{item['time']}** {plain(item['text'])}")
-        parts.append(f"![{first['time']} 的画面]({image})")
+        parts.append(picture_text(first["time"], image, picture))
         shown = first.get("code") or first["screen"]
         if shown:
             fence = "`" * max([3] + [len(run) + 1 for run in re.findall("`+", shown)])
